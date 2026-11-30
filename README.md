@@ -201,9 +201,68 @@ The public SDK interfaces are documented at
 [Tracing](https://openai.github.io/openai-agents-python/tracing/) and
 [TracingProcessor](https://openai.github.io/openai-agents-python/ref/tracing/processor_interface/).
 
-## Optional live API smoke test
+## Run Qwen locally with llama.cpp
 
-Only this example incurs model usage. Example shows accepting `PINCER_OPENAI_API_KEY` first, then `OPENAI_API_KEY`; the former
+Install [llama.cpp](https://github.com/ggml-org/llama.cpp/releases) and download
+[Qwen2.5-0.5B-Instruct GGUF](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF).
+Use `qwen2.5-0.5b-instruct-q4_k_m.gguf` or substitute the `q4_0` file. Start a
+CPU-only server on loopback. The model's Jinja chat template handles function
+calls and the alias stays the same whichever quantization you select.
+
+```bash
+llama-server -m qwen2.5-0.5b-instruct-q4_k_m.gguf \
+  --host 127.0.0.1 --port 8090 --alias qwen2.5-0.5b-instruct \
+  --jinja -t 2 -c 1024 -np 1 -ngl 0 --seed 42
+```
+
+Stream a controlled prompt through the SDK and the existing Pincer adapter.
+The local mode uses `/v1/chat/completions` with a placeholder key. Pass
+`--model` if you gave the server a different alias.
+For an existing Python agent, use `pincer.local.local_chat_model` as an async
+context manager and pass its model to `Agent(model=...)`. Keep the run and
+stream consumption inside that context.
+
+```bash
+python examples/live_agent.py --local-url http://127.0.0.1:8090/v1 \
+  --prompt 'Reply with only the word ready.'
+pincer debug TRACE --follow
+```
+
+Replace `TRACE` with the printed path. The example prints text deltas as they
+arrive. The debugger follows SDK span events as they are written to JSONL,
+including the open model step and its eventual end. Detaching the debugger
+leaves generation running.
+
+To test live workflow approval and durable continuation, start with a fresh
+directory and run the breakpoint demo against the same server.
+
+```bash
+python examples/tool_breakpoint.py pause traces/local-breakpoint --local-url http://127.0.0.1:8090/v1
+pincer debug traces/local-breakpoint/paused.jsonl --checkpoint traces/local-breakpoint/checkpoint.sqlite3 --list
+python examples/tool_breakpoint.py resume traces/local-breakpoint --local-url http://127.0.0.1:8090/v1
+```
+
+The first request streams a structured `lookup` call. Pincer saves it before
+dispatch. `resume` approves the saved call, commits its result, and starts
+the next model turn in a new trace. Use the same endpoint, alias, GGUF, and
+chat template throughout a run.
+
+For a controlled outage, stop your test server after `pause` has printed the
+committed checkpoint, then run `resume`. The local tool result is committed
+before the request fails. Restart the server with the same settings and run
+`recover` to continue from that result.
+
+```bash
+python examples/tool_breakpoint.py recover traces/local-breakpoint --local-url http://127.0.0.1:8090/v1
+```
+
+Recovery starts a fresh model turn from the saved tool result. It does not
+resume a partially generated token stream. If inference fails before the first
+checkpoint is committed, start a new run in a fresh directory.
+
+## Optional hosted API smoke test
+
+The hosted mode accepts `PINCER_OPENAI_API_KEY` first, then `OPENAI_API_KEY`. The former
 can be used with a supported cloud secret binding. `.env` files are ignored by Git
 but are not automatically loaded.
 

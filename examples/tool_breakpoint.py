@@ -5,16 +5,18 @@ import sqlite3
 from pathlib import Path
 from uuid import uuid4
 
-from agents import Agent, RunConfig, Runner, function_tool, set_trace_processors
+from agents import Agent, ModelSettings, RunConfig, Runner, function_tool, set_trace_processors
 from agents.items import ModelResponse
 from agents.models.interface import Model
 from agents.tracing import generation_span, trace
 from agents.usage import Usage
+from openai import OpenAIError
 from openai.types.responses import ResponseFunctionToolCall, ResponseOutputMessage, ResponseOutputText
 
 from pincer import OpenAIAgentsTraceAdapter
 from pincer.debugger import TraceView
-from pincer.runner import RecoveryProfile, resume_breakpoint, save_breakpoint
+from pincer.local import QWEN_MODEL, local_chat_model
+from pincer.runner import RecoveryProfile, recover_checkpoint, resume_breakpoint, save_breakpoint
 from pincer.trace import iter_events
 
 
@@ -59,23 +61,33 @@ def recovery_profile(*, interrupt: bool = False) -> RecoveryProfile:
     return RecoveryProfile("pincer-breakpoint-demo-v1", agent, config)
 
 
-async def run(phase: str, directory: Path) -> None:
+async def _run_phase(
+    phase: str, directory: Path, profile: RecoveryProfile, *, streamed: bool = False,
+) -> None:
     checkpoint_path = directory / "checkpoint.sqlite3"
     trace_name = "paused.jsonl" if phase == "pause" else f"resumed-{uuid4().hex}.jsonl"
-    profile = recovery_profile(interrupt=phase == "interrupt")
     agent, config = profile.agent, profile.run_config
     processor = OpenAIAgentsTraceAdapter(directory / trace_name)
     set_trace_processors([processor])
     try:
+        print(f"Trace: {processor.path}", flush=True)
         with trace(f"Tool breakpoint {phase}"):
             if phase == "pause":
-                result = await Runner.run(agent, "Describe Pincer", max_turns=3, run_config=config)
+                if streamed:
+                    result = Runner.run_streamed(
+                        agent, "Describe Pincer", max_turns=3, run_config=config,
+                    )
+                    async for _ in result.stream_events():
+                        pass
+                else:
+                    result = await Runner.run(agent, "Describe Pincer", max_turns=3, run_config=config)
                 breakpoint = save_breakpoint(
                     checkpoint_path, result.to_state(), configuration_id=profile.configuration_id,
                     trace_adapter=processor,
                 )
             else:
-                result = await resume_breakpoint(
+                continue_run = recover_checkpoint if phase == "recover" else resume_breakpoint
+                result = await continue_run(
                     agent, checkpoint_path, run_config=config,
                     configuration_id=profile.configuration_id, trace_adapter=processor,
                 )
@@ -83,22 +95,54 @@ async def run(phase: str, directory: Path) -> None:
         set_trace_processors([])
         processor.shutdown()
 
-    print(f"Trace: {processor.path}")
+    if processor.write_errors:
+        raise RuntimeError(f"Trace recording failed ({processor.write_errors} write errors)")
     if phase == "pause":
         print(f"Checkpoint: {checkpoint_path}")
         print(TraceView(iter_events(processor.path)).listing(breakpoint=breakpoint))
+    elif result.interruptions:
+        print(f"Paused for tool approval. Inspect {checkpoint_path} before continuing.")
     else:
         print(result.final_output)
 
 
+async def run(
+    phase: str, directory: Path, *, local_url: str | None = None, model: str = QWEN_MODEL,
+) -> None:
+    if local_url is None:
+        await _run_phase(phase, directory, recovery_profile(interrupt=phase == "interrupt"))
+        return
+
+    async with local_chat_model(local_url, model=model) as chat_model:
+        agent = Agent(
+            name="local breakpoint demo", model=chat_model, tools=[lookup],
+            instructions="Call lookup with topic Pincer once, then summarize its result.",
+            model_settings=ModelSettings(tool_choice="lookup", max_tokens=128, temperature=0),
+        )
+        profile = RecoveryProfile(
+            f"pincer-local-breakpoint-v1:{local_url.rstrip('/')}:{model}",
+            agent,
+            RunConfig(trace_include_sensitive_data=False),
+        )
+        await _run_phase(phase, directory, profile, streamed=True)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("phase", choices=("pause", "resume", "interrupt"))
+    parser.add_argument("phase", choices=("pause", "resume", "interrupt", "recover"))
     parser.add_argument("directory", type=Path, help="local directory for the trace and checkpoint")
+    parser.add_argument("--local-url", help="llama.cpp API root, including /v1")
+    parser.add_argument("--model", help=f"llama.cpp alias (default: {QWEN_MODEL})")
     args = parser.parse_args()
+    if args.local_url is not None and args.phase == "interrupt":
+        parser.error("The interrupt phase uses the offline demo model.")
+    if args.model is not None and args.local_url is None:
+        parser.error("--model requires --local-url.")
     try:
-        asyncio.run(run(args.phase, args.directory))
-    except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
+        asyncio.run(run(
+            args.phase, args.directory, local_url=args.local_url, model=args.model or QWEN_MODEL,
+        ))
+    except (OpenAIError, OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
         parser.exit(1, f"tool breakpoint: {exc}\n")
 
 

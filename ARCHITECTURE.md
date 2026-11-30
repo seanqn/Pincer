@@ -12,6 +12,7 @@ Pincer/
     ├── pincer/
         ├── __init__.py
         ├── adapter.py          # Defines adapter(s) trace processing
+        ├── local.py            # Connects the Agents SDK to a local Chat Completions server
         ├── cli.py              # Defines CLI output
         ├── runner.py           # Defines breakpoint and resume capabilites
         ├── debugger.py         # Defines the foundational debugger logic and debug subcommands
@@ -33,7 +34,8 @@ Adapters (Model API) --> Pincer [Adapter Logic <--> Debugger <-- Runner(Breakpoi
 ## 3. External Integrations / APIs
 
 - OpenAI: Agents SDK, particularly the TracingProcessor
-- TBI: Claude, Gemini, and Local LLM integration
+- llama.cpp: local Chat Completions through the Agents SDK with the same tracing processor
+- TBI: Claude and Gemini
 
 ## 4. Deployment & Infrastructure
 
