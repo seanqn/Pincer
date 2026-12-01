@@ -8,8 +8,6 @@ from openai import AsyncOpenAI, DefaultAsyncHttpxClient, omit
 
 QWEN_MODEL = "qwen2.5-0.5b-instruct"
 
-
-@asynccontextmanager
 async def local_chat_model(
     base_url: str, *, model: str = QWEN_MODEL,
 ) -> AsyncIterator[OpenAIChatCompletionsModel]:
