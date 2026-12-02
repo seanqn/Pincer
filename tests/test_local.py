@@ -2,14 +2,17 @@ import asyncio
 import json
 
 import httpx2
+import pytest
 from agents import Agent, RunConfig, Runner, set_trace_processors
 
 from pincer import OpenAIAgentsTraceAdapter
 from pincer import local
+from pincer.cli import main
 from pincer.trace import iter_events
 
 
-def test_local_model_stream_uses_chat_completions_and_existing_trace(tmp_path, monkeypatch):
+@pytest.fixture
+def local_requests(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "hosted-key")
     monkeypatch.setenv("OPENAI_BASE_URL", "https://example.invalid/v1")
     monkeypatch.setenv("OPENAI_ORG_ID", "hosted-org")
@@ -41,6 +44,10 @@ def test_local_model_stream_uses_chat_completions_and_existing_trace(tmp_path, m
         return httpx2.AsyncClient(transport=httpx2.MockTransport(respond), **kwargs)
 
     monkeypatch.setattr(local, "DefaultAsyncHttpxClient", client)
+    return requests
+
+
+def test_local_model_stream_uses_chat_completions_and_existing_trace(tmp_path, local_requests):
     trace_path = tmp_path / "local.jsonl"
     processor = OpenAIAgentsTraceAdapter(trace_path)
 
@@ -62,7 +69,7 @@ def test_local_model_stream_uses_chat_completions_and_existing_trace(tmp_path, m
         set_trace_processors([])
         processor.shutdown()
 
-    request, = requests
+    request, = local_requests
     assert str(request.url) == "http://127.0.0.1:8090/v1/chat/completions"
     assert request.headers["Authorization"] == "Bearer local"
     assert "OpenAI-Organization" not in request.headers
@@ -73,3 +80,39 @@ def test_local_model_stream_uses_chat_completions_and_existing_trace(tmp_path, m
     assert all(event["details"]["model"] == local.QWEN_MODEL for event in model_events)
     assert "ready" not in trace_path.read_text()
     assert processor.write_errors == 0
+
+
+@pytest.mark.parametrize("omit_prompt", [False, True])
+def test_local_trace_command_records_and_displays_conversation(
+    tmp_path, local_requests, capsys, omit_prompt,
+):
+    path = tmp_path / "local.jsonl"
+    prompt = "Reply with ready"
+    args = ["trace", "local", "--prompt", prompt, "--output", str(path), "-v"]
+    if omit_prompt:
+        args.append("--no-store-prompt")
+    main(args)
+    live = capsys.readouterr()
+    records = list(iter_events(path))
+    assert [json.loads(line) for line in live.out.splitlines()] == records
+    assert 'Reply: "ready"' in live.err
+    assert json.loads(local_requests[0].content)["messages"][-1]["content"] == prompt
+    assert len({record["trace_id"] for record in records}) == 1
+    messages = [record["details"] for record in records if record["event"] == "conversation.message"]
+    expected = [{"turn": 1, "role": "assistant", "content": "ready"}]
+    if not omit_prompt:
+        expected.insert(0, {"turn": 1, "role": "user", "content": prompt})
+        assert records[1]["event"] == "conversation.message"
+    else:
+        assert prompt not in path.read_text()
+    assert messages == expected
+    assert records[-2]["details"] == expected[-1]
+    assert records[-1]["event"] == "trace.ended"
+
+    main(["trace", "view", str(path), "-v"])
+    assert capsys.readouterr().out == live.out
+    main(["debug", str(path), "--list"])
+    listing = capsys.readouterr().out
+    assert 'Turn 1 | assistant: "ready"' in listing
+    assert (prompt in listing) != omit_prompt
+    assert "INCOMPLETE:" not in listing

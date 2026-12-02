@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Lock
@@ -32,10 +34,19 @@ class OpenAIAgentsTraceAdapter(TracingProcessor):
     and set_trace_processors([processor])
     """
 
-    def __init__(self, path: str | Path, *, capture_content: bool = False):
+    def __init__(
+        self, path: str | Path, *, capture_content: bool = False,
+        on_record: Callable[[dict], None] | None = None,
+    ):
+        """Optionally notify a consumer in write order after each successful append.
+
+        The consumer runs synchronously under the lock and must not reenter the adapter.
+        """
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._file = self.path.open("xb", buffering=0)
+        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        self._file = os.fdopen(fd, "wb", buffering=0)
+        self._on_record = on_record
         self.capture_content = capture_content
         self._lock = Lock()
         self._sequence = 0
@@ -70,11 +81,6 @@ class OpenAIAgentsTraceAdapter(TracingProcessor):
                                 response.model_dump(mode="json") if response else None
                             )
                 record = {
-                    "schema_version": 1,
-                    "event_id": str(uuid4()),
-                    "sequence": self._sequence + 1,
-                    "write_errors": self.write_errors,
-                    "timestamp": datetime.now(timezone.utc).isoformat(),
                     "source": "openai-agents",
                     "event": event,
                     "trace_id": item.trace_id,
@@ -92,20 +98,52 @@ class OpenAIAgentsTraceAdapter(TracingProcessor):
                     "error": (error if self.capture_content else {"message": "[content omitted]"}) if error else None,
                     "details": details,
                 }
-                encoded = (json.dumps(record, ensure_ascii=True, allow_nan=False) + "\n").encode("ascii")
-                written = self._file.write(encoded)
-                if written != len(encoded):
-                    # A partial line cannot safely be followed by another record.
-                    if written:
-                        self._file.close()
-                    raise OSError("Incomplete trace write")
-                self._sequence += 1
+                self._append(record)
                 if event == "span.ended" and record["kind"] == "model":
                     self._last_model_spans[item.trace_id] = item.span_id
             except Exception:
                 self.write_errors += 1
                 # Exception text may include user payloads; do not log it.
                 logger.error("Pincer could not record a trace event; inspect write_errors.")
+
+            else:
+                if self._on_record is not None:
+                    self._on_record(record)
+
+    def _append(self, record: dict) -> None:
+        """Append a record while holding the adapter lock."""
+        record.update(
+            schema_version=1, event_id=str(uuid4()), sequence=self._sequence + 1,
+            write_errors=self.write_errors, timestamp=datetime.now(timezone.utc).isoformat(),
+        )
+        encoded = (json.dumps(record, ensure_ascii=True, allow_nan=False) + "\n").encode("ascii")
+        written = self._file.write(encoded)
+        if written != len(encoded):
+            if written:
+                self._file.close()
+            raise OSError("Incomplete trace write")
+        self._sequence += 1
+
+    def record_message(self, trace_id: str, turn: int, role: str, content: str) -> None:
+        """Record a conversation message on the same sequence as SDK events."""
+        record = {
+            "source": "pincer",
+            "event": "conversation.message",
+            "trace_id": trace_id,
+            "span_id": None,
+            "parent_id": None,
+            "kind": "message",
+            "sdk_type": None,
+            "status": "recorded",
+            "started_at": None,
+            "ended_at": None,
+            "error": None,
+            "details": {"turn": turn, "role": role, "content": content},
+        }
+        with self._lock:
+            self._append(record)
+            if self._on_record is not None:
+                self._on_record(record)
 
     def last_model_span_id(self, trace_id: str) -> str | None:
         """Return the latest recorded model boundary within an active trace."""

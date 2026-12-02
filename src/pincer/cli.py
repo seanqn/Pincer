@@ -14,12 +14,14 @@ def render(path: str | Path) -> str:
     write_errors = 0
     for event in iter_events(path):
         key = (event["trace_id"], event["span_id"])
-        if event["event"].endswith("started"):
-            starts.add(key)
-        else:
-            ends.add(key)
+        if event["event"] != "conversation.message":
+            if event["event"].endswith("started"):
+                starts.add(key)
+            else:
+                ends.add(key)
         write_errors = max(write_errors, event.get("write_errors", 0))
-        label = event["details"].get("name", event["details"].get("model", event["kind"]))
+        details = event["details"]
+        label = details.get("name", details.get("model", details.get("role", event["kind"])))
         # JSON escaping prevents payloads/names injecting terminal controls.
         lines.append(
             f'{event["sequence"]:04d} {event["event"]:13} '
@@ -42,6 +44,9 @@ def render(path: str | Path) -> str:
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "trace":
+        from .trace_cli import main as trace_main
+        return trace_main(argv[1:])
     if argv and argv[0] == "debug":
         from .debugger import main as debug_main
         return debug_main(argv[1:])
@@ -49,7 +54,7 @@ def main(argv=None):
         from .recovery_cli import main as recover_main
         return recover_main(argv[1:])
     parser = argparse.ArgumentParser(
-        description=__doc__, epilog="See pincer debug --help and pincer recover --help."
+        description=__doc__, epilog="See pincer trace --help, pincer debug --help and pincer recover --help."
     )
     parser.add_argument("trace", type=Path)
     args = parser.parse_args(argv)

@@ -48,6 +48,14 @@ def describe_breakpoint(breakpoint: ToolBreakpoint) -> str:
     ])
 
 
+def _message_line(event: dict) -> str:
+    details = event["details"]
+    return (
+        f'Trace {quoted(event["trace_id"])} | Turn {details["turn"]} | '
+        f'{details["role"]}: {quoted(details["content"])}'
+    )
+
+
 def _checkpoint_label(checkpoint: Checkpoint) -> str:
     kind = "Tool result" if checkpoint.kind == "tool_result" else "Tool approval"
     return f"Checkpoint {checkpoint.id} | {kind} | {checkpoint.action}"
@@ -120,6 +128,7 @@ class TraceView:
     def __init__(self, events: Iterable[dict] = (), *, following: bool = False):
         self.spans: dict[tuple[str, str | None], Span] = {}
         self.steps: list[Span] = []
+        self.messages: list[dict] = []
         self.following = following
         self.write_errors = 0
         self.checkpoint_history: CheckpointHistory | None = None
@@ -156,9 +165,14 @@ class TraceView:
             lines.append(line)
         return "\n".join(lines)
 
-    def add_event(self, event: dict) -> Span:
-        """Apply one validated record in input order and return its span."""
+    def add_event(self, event: dict) -> Span | None:
+        """Apply one validated record and return its span for lifecycle events."""
         number = self._event_count + 1
+        if event["event"] == "conversation.message":
+            self.messages.append(event)
+            self.write_errors = max(self.write_errors, event.get("write_errors", 0))
+            self._event_count = number
+            return None
         key = (event["trace_id"], event["span_id"])
         span = self.spans.get(key)
         starting = event["event"].endswith("started")
@@ -226,6 +240,9 @@ class TraceView:
             lines.append(f"INCOMPLETE: {incomplete} trace/span lifecycle(s) have an observation gap.")
         if open_spans:
             lines.append(f"Open trace/span lifecycles: {open_spans}")
+        if self.messages:
+            lines.extend(["", "Conversation:"])
+            lines.extend(_message_line(event) for event in self.messages)
         if not self.steps:
             lines.append("No model or tool steps recorded.")
         group = None
@@ -424,7 +441,9 @@ async def follow(path: Path, *, checkpoint: Path | None = None) -> None:
                 previous_errors = view.write_errors
                 for event in source.read_available():
                     span = view.add_event(event)
-                    if span.number is not None:
+                    if span is None:
+                        updates.append(_message_line(event))
+                    elif span.number is not None:
                         updates.append(
                             f"Step {span.number:02d} {quoted(span.label)} | {view.span_result(span)}"
                         )

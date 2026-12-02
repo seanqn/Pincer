@@ -215,23 +215,34 @@ llama-server -m qwen2.5-0.5b-instruct-q4_k_m.gguf \
   --jinja -t 2 -c 1024 -np 1 -ngl 0 --seed 42
 ```
 
-Stream a controlled prompt through the SDK and the existing Pincer adapter.
-The local mode uses `/v1/chat/completions` with a placeholder key. Pass
-`--model` if you gave the server a different alias.
-For an existing Python agent, use `pincer.local.local_chat_model` as an async
-context manager and pass its model to `Agent(model=...)`. Keep the run and
-stream consumption inside that context.
+Submit a prompt, view trace events as they arrive, and save the run in one
+terminal. The local mode uses `/v1/chat/completions` with a placeholder key.
+Pass `--model` if you gave the server a different alias.
 
 ```bash
-python examples/live_agent.py --local-url http://127.0.0.1:8090/v1 \
+pincer trace local --local-url http://127.0.0.1:8090/v1 \
   --prompt 'Reply with only the word ready.'
-pincer debug TRACE --follow
 ```
 
-Replace `TRACE` with the printed path. The example prints text deltas as they
-arrive. The debugger follows SDK span events as they are written to JSONL,
-including the open model step and its eventual end. Detaching the debugger
-leaves generation running.
+The command prints the trace path and final reply. The saved trace includes the
+user message and assistant reply as `conversation.message` records, linked by
+trace ID and turn number. Use `--no-store-prompt` to omit the user message.
+The assistant reply is still saved and may repeat text from the prompt.
+
+The default display shows one compact line per event. Add `-v` for full stored
+JSONL records on stdout, including conversation text. The trace path and final
+reply go to stderr in this mode. Replace `TRACE` below with the printed path.
+
+```bash
+pincer trace view TRACE -v
+pincer debug TRACE
+```
+
+For an existing Python agent, use `pincer.local.local_chat_model` as an async
+context manager and pass its model to `Agent(model=...)`. Keep the run and
+stream consumption inside that context. For an instrumented run writing to a
+file, use `pincer trace view TRACE --follow` to display events or
+`pincer debug TRACE --follow` to inspect steps interactively.
 
 To test live workflow approval and durable continuation, start with a fresh
 directory and run the breakpoint demo against the same server.
@@ -288,13 +299,17 @@ included when exposed by the SDK; absent usage does not mean zero usage.
 
 - `trace.started` / `trace.ended` delimit an observed trace, not business success.
 - `span.started` records entry; `span.ended` reports an SDK error if supplied.
+- `conversation.message` records a trace-scoped user or assistant message.
+  Its `details` include `role`, `content`, and a one-based `turn` shared by
+  the prompt and reply. Span and parent IDs are null.
 - `ended_without_reported_error` does not prove the operation succeeded.
 - A missing start or end appears as **INCOMPLETE**. This observation gap leaves
   the execution state unknown unless the runner reports it separately.
 - Tool errors handled by the framework may appear inside otherwise completed runs.
   Pincer relies on SDK error reporting and cannot infer failures hidden in outputs.
 
-By default, prompts, outputs, trace names/metadata, and error text are omitted.
+By default, SDK span payloads, trace names/metadata, and error text are omitted.
+The local trace command records conversation messages separately as described above.
 Tool/agent names, model names, IDs, timestamps, and usage remain; keep secrets out
 of these labels. `capture_content=True` explicitly records SDK payloads and error
 details without automatic redaction. Only enable it with data you can store locally.

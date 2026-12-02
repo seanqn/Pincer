@@ -40,7 +40,8 @@ class TraceRecordReader:
             if type(write_errors) is not int or write_errors < 0:
                 raise ValueError("invalid write error count")
             if event["event"] not in (
-                "trace.started", "trace.ended", "span.started", "span.ended"
+                "trace.started", "trace.ended", "span.started", "span.ended",
+                "conversation.message",
             ):
                 raise ValueError("unknown event")
             for key in ("trace_id", "kind", "status"):
@@ -55,6 +56,16 @@ class TraceRecordReader:
                 raise ValueError("invalid span identifier")
             if not isinstance(event["details"], dict):
                 raise ValueError("invalid details")
+            if event["event"] == "conversation.message":
+                details = event["details"]
+                if (
+                    event["kind"] != "message"
+                    or event["parent_id"] is not None
+                    or details["role"] not in ("user", "assistant")
+                    or type(details["turn"]) is not int or details["turn"] < 1
+                    or not isinstance(details["content"], str)
+                ):
+                    raise ValueError("invalid conversation message")
             if event["error"] is not None and not isinstance(event["error"], dict):
                 raise ValueError("invalid error")
         except (ValueError, KeyError, TypeError) as exc:
