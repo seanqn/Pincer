@@ -126,19 +126,41 @@ class OpenAIAgentsTraceAdapter(TracingProcessor):
 
     def record_message(self, trace_id: str, turn: int, role: str, content: str) -> None:
         """Record a conversation message on the same sequence as SDK events."""
+        self._record_pincer_event(
+            trace_id, "conversation.message", "message",
+            {"turn": turn, "role": role, "content": content},
+        )
+
+    def record_model_output(
+        self, trace_id: str, *, turn_id: str, sequence: int, output_kind: str,
+        content: str | None, item_id: str | None = None,
+        output_index: int | None = None, first_output_seconds: float | None = None,
+    ) -> None:
+        """Record one observed delta, with None for content the caller omits."""
+        self._record_pincer_event(trace_id, "model.output.delta", "model", {
+            "turn_id": turn_id,
+            "sequence": sequence,
+            "output_kind": output_kind,
+            "content": content,
+            "item_id": item_id,
+            "output_index": output_index,
+            "first_output_seconds": first_output_seconds,
+        })
+
+    def _record_pincer_event(self, trace_id: str, event: str, kind: str, details: dict) -> None:
         record = {
             "source": "pincer",
-            "event": "conversation.message",
+            "event": event,
             "trace_id": trace_id,
             "span_id": None,
             "parent_id": None,
-            "kind": "message",
+            "kind": kind,
             "sdk_type": None,
             "status": "recorded",
             "started_at": None,
             "ended_at": None,
             "error": None,
-            "details": {"turn": turn, "role": role, "content": content},
+            "details": details,
         }
         with self._lock:
             self._append(record)

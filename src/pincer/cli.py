@@ -14,7 +14,7 @@ def render(path: str | Path) -> str:
     write_errors = 0
     for event in iter_events(path):
         key = (event["trace_id"], event["span_id"])
-        if event["event"] != "conversation.message":
+        if event["event"].startswith(("trace.", "span.")):
             if event["event"].endswith("started"):
                 starts.add(key)
             else:

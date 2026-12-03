@@ -64,13 +64,14 @@ async def model_output_deltas(
         )
 
 
-def _format_model_output(delta: ModelOutputDelta) -> str:
-    fields = [f"Model output {delta.sequence:04d}", delta.kind]
-    if delta.output_index is not None:
-        fields.append(f"item={delta.output_index}")
-    if delta.first_output_seconds is not None:
-        fields.append(f"first output in {delta.first_output_seconds:.3f}s")
-    fields.append(json.dumps(delta.text, ensure_ascii=True))
+def _format_model_output(details: dict) -> str:
+    fields = [f"Model output {details['sequence']:04d}", details["output_kind"]]
+    if details["output_index"] is not None:
+        fields.append(f"item={details['output_index']}")
+    if details["first_output_seconds"] is not None:
+        fields.append(f"first output in {details['first_output_seconds']:.3f}s")
+    content = details["content"]
+    fields.append("[content omitted]" if content is None else json.dumps(content, ensure_ascii=True))
     return " | ".join(fields)
 
 
@@ -79,6 +80,8 @@ def format_event(record: dict, *, verbose: bool = False) -> str:
         return json.dumps(record, ensure_ascii=True)
     event = record["event"]
     details = record["details"]
+    if event == "model.output.delta":
+        return _format_model_output(details)
     label = details.get("name", details.get("model", details.get("role", record["kind"])))
     fields = [
         f'{record["sequence"]:04d}', event, json.dumps(label),
@@ -122,6 +125,7 @@ async def _run_local(args: argparse.Namespace) -> None:
             with trace("Pincer local") as run_trace:
                 if not args.no_store_prompt:
                     processor.record_message(run_trace.trace_id, 1, "user", args.prompt)
+                turn_id = uuid4().hex
                 request_started_at = monotonic()
                 result = Runner.run_streamed(
                     agent, args.prompt, max_turns=1,
@@ -130,16 +134,17 @@ async def _run_local(args: argparse.Namespace) -> None:
                 async for delta in model_output_deltas(
                     result.stream_events(), request_started_at=request_started_at,
                 ):
-                    # Keep verbose stdout reserved for saved JSONL records.
-                    if display_error is None:
-                        try:
-                            print(
-                                _format_model_output(delta),
-                                file=sys.stderr if args.verbose else sys.stdout,
-                                flush=True,
-                            )
-                        except OSError as exc:
-                            display_error = exc
+                    content = delta.text if delta.kind == "text" or args.store_model_content else None
+                    processor.record_model_output(
+                        run_trace.trace_id,
+                        turn_id=turn_id,
+                        sequence=delta.sequence,
+                        output_kind=delta.kind,
+                        content=content,
+                        item_id=delta.item_id or None,
+                        output_index=delta.output_index,
+                        first_output_seconds=delta.first_output_seconds,
+                    )
                 reply = result.final_output
                 if isinstance(reply, str):
                     processor.record_message(run_trace.trace_id, 1, "assistant", reply)
@@ -179,6 +184,10 @@ def main(argv=None) -> None:
     local.add_argument("--model", default=QWEN_MODEL, help="llama.cpp model alias")
     local.add_argument("--output", type=Path, help="new JSONL trace path")
     local.add_argument("--no-store-prompt", action="store_true", help="omit the user message from the trace")
+    local.add_argument(
+        "--store-model-content", action="store_true",
+        help="also store non-text model payloads such as tool arguments and reasoning output",
+    )
     view = commands.add_parser("view", help="display JSONL records from a trace file")
     view.add_argument("trace", type=Path)
     view.add_argument("--follow", action="store_true", help="watch for new records until Ctrl-C")

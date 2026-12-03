@@ -1,5 +1,6 @@
 """Incremental reader for schema-v1 JSONL events."""
 import json
+from math import isfinite
 from codecs import getincrementaldecoder
 from collections.abc import Iterator
 from pathlib import Path
@@ -41,7 +42,7 @@ class TraceRecordReader:
                 raise ValueError("invalid write error count")
             if event["event"] not in (
                 "trace.started", "trace.ended", "span.started", "span.ended",
-                "conversation.message",
+                "conversation.message", "model.output.delta",
             ):
                 raise ValueError("unknown event")
             for key in ("trace_id", "kind", "status"):
@@ -66,12 +67,42 @@ class TraceRecordReader:
                     or not isinstance(details["content"], str)
                 ):
                     raise ValueError("invalid conversation message")
+            if event["event"] == "model.output.delta":
+                self._validate_model_output(event)
             if event["error"] is not None and not isinstance(event["error"], dict):
                 raise ValueError("invalid error")
         except (ValueError, KeyError, TypeError) as exc:
             raise ValueError(f"Invalid trace record at line {self._line_number}") from exc
         self._sequence = event["sequence"]
         return event
+
+
+    @staticmethod
+    def _validate_model_output(event: dict) -> None:
+        details = event["details"]
+        turn_id = details["turn_id"]
+        sequence = details["sequence"]
+        content = details["content"]
+        item_id = details["item_id"]
+        index = details["output_index"]
+        latency = details["first_output_seconds"]
+        if (
+            event["kind"] != "model"
+            or event["parent_id"] is not None
+            or not isinstance(turn_id, str) or not turn_id
+            or type(sequence) is not int or sequence < 1
+            or details["output_kind"] not in (
+                "text", "tool_arguments", "reasoning_text", "reasoning_summary", "refusal",
+            )
+            or (content is not None and (not isinstance(content, str) or not content))
+            or (item_id is not None and (not isinstance(item_id, str) or not item_id))
+            or (index is not None and (type(index) is not int or index < 0))
+            or (latency is not None and (
+                sequence != 1 or type(latency) not in (int, float) or latency < 0
+                or (type(latency) is float and not isfinite(latency))
+            ))
+        ):
+            raise ValueError("invalid model output delta")
 
 
 def iter_events(path: str | Path) -> Iterator[dict]:

@@ -168,8 +168,9 @@ class TraceView:
     def add_event(self, event: dict) -> Span | None:
         """Apply one validated record and return its span for lifecycle events."""
         number = self._event_count + 1
-        if event["event"] == "conversation.message":
-            self.messages.append(event)
+        if event["event"] in ("conversation.message", "model.output.delta"):
+            if event["event"] == "conversation.message":
+                self.messages.append(event)
             self.write_errors = max(self.write_errors, event.get("write_errors", 0))
             self._event_count = number
             return None
@@ -441,8 +442,10 @@ async def follow(path: Path, *, checkpoint: Path | None = None) -> None:
                 previous_errors = view.write_errors
                 for event in source.read_available():
                     span = view.add_event(event)
-                    if span is None:
+                    if event["event"] == "conversation.message":
                         updates.append(_message_line(event))
+                    elif span is None:
+                        continue
                     elif span.number is not None:
                         updates.append(
                             f"Step {span.number:02d} {quoted(span.label)} | {view.span_result(span)}"
