@@ -3,17 +3,75 @@ import argparse
 import asyncio
 import json
 import sys
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from time import sleep
+from time import monotonic, sleep
 from uuid import uuid4
 
 from agents import Agent, ModelSettings, RunConfig, Runner, set_trace_processors
 from agents.tracing import trace
+from agents.stream_events import StreamEvent
 
 from .adapter import OpenAIAgentsTraceAdapter
 from .local import QWEN_MODEL, local_chat_model
 from .trace import TraceFollower, iter_events
+
+
+_OUTPUT_KINDS = {
+    "response.output_text.delta": "text",
+    "response.function_call_arguments.delta": "tool_arguments",
+    "response.reasoning_text.delta": "reasoning_text",
+    "response.reasoning_summary_text.delta": "reasoning_summary",
+    "response.refusal.delta": "refusal",
+}
+
+
+@dataclass(frozen=True)
+class ModelOutputDelta:
+    sequence: int
+    kind: str
+    text: str
+    item_id: str | None
+    output_index: int | None
+    first_output_seconds: float | None
+
+
+async def model_output_deltas(
+    events: AsyncIterator[StreamEvent], *, request_started_at: float,
+) -> AsyncIterator[ModelOutputDelta]:
+    """Yield visible model payloads in SDK observation order as the run advances."""
+    sequence = 0
+    async for event in events:
+        if event.type != "raw_response_event":
+            continue
+        data = event.data
+        kind = _OUTPUT_KINDS.get(data.type)
+        if kind is None:
+            continue
+        delta = getattr(data, "delta", None)
+        if not isinstance(delta, str) or not delta:
+            continue
+        sequence += 1
+        yield ModelOutputDelta(
+            sequence=sequence,
+            kind=kind,
+            text=delta,
+            item_id=getattr(data, "item_id", None),
+            output_index=getattr(data, "output_index", None),
+            first_output_seconds=monotonic() - request_started_at if sequence == 1 else None,
+        )
+
+
+def _format_model_output(delta: ModelOutputDelta) -> str:
+    fields = [f"Model output {delta.sequence:04d}", delta.kind]
+    if delta.output_index is not None:
+        fields.append(f"item={delta.output_index}")
+    if delta.first_output_seconds is not None:
+        fields.append(f"first output in {delta.first_output_seconds:.3f}s")
+    fields.append(json.dumps(delta.text, ensure_ascii=True))
+    return " | ".join(fields)
 
 
 def format_event(record: dict, *, verbose: bool = False) -> str:
@@ -64,12 +122,24 @@ async def _run_local(args: argparse.Namespace) -> None:
             with trace("Pincer local") as run_trace:
                 if not args.no_store_prompt:
                     processor.record_message(run_trace.trace_id, 1, "user", args.prompt)
+                request_started_at = monotonic()
                 result = Runner.run_streamed(
                     agent, args.prompt, max_turns=1,
                     run_config=RunConfig(trace_include_sensitive_data=False),
                 )
-                async for _ in result.stream_events():
-                    pass
+                async for delta in model_output_deltas(
+                    result.stream_events(), request_started_at=request_started_at,
+                ):
+                    # Keep verbose stdout reserved for saved JSONL records.
+                    if display_error is None:
+                        try:
+                            print(
+                                _format_model_output(delta),
+                                file=sys.stderr if args.verbose else sys.stdout,
+                                flush=True,
+                            )
+                        except OSError as exc:
+                            display_error = exc
                 reply = result.final_output
                 if isinstance(reply, str):
                     processor.record_message(run_trace.trace_id, 1, "assistant", reply)
