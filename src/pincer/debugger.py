@@ -56,6 +56,18 @@ def _message_line(event: dict) -> str:
     )
 
 
+def _chunk_line(event: dict) -> str:
+    details = event["details"]
+    fields = [f"Chunk {details['sequence']:02d}", details["output_kind"]]
+    if details["output_index"] is not None:
+        fields.append(f"item={details['output_index']}")
+    if details["first_output_seconds"] is not None:
+        fields.append(f"first output in {details['first_output_seconds']:.3f}s")
+    content = details["content"]
+    fields.append("[content omitted]" if content is None else quoted(content))
+    return " | ".join(fields)
+
+
 def _checkpoint_label(checkpoint: Checkpoint) -> str:
     kind = "Tool result" if checkpoint.kind == "tool_result" else "Tool approval"
     return f"Checkpoint {checkpoint.id} | {kind} | {checkpoint.action}"
@@ -129,6 +141,8 @@ class TraceView:
         self.spans: dict[tuple[str, str | None], Span] = {}
         self.steps: list[Span] = []
         self.messages: list[dict] = []
+        self.chunks_by_span: dict[tuple[str, str], list[dict]] = {}
+        self.unlinked_chunks: dict[str, list[dict]] = {}
         self.following = following
         self.write_errors = 0
         self.checkpoint_history: CheckpointHistory | None = None
@@ -166,14 +180,22 @@ class TraceView:
         return "\n".join(lines)
 
     def add_event(self, event: dict) -> Span | None:
-        """Apply one validated record and return its span for lifecycle events."""
-        number = self._event_count + 1
-        if event["event"] in ("conversation.message", "model.output.delta"):
-            if event["event"] == "conversation.message":
-                self.messages.append(event)
-            self.write_errors = max(self.write_errors, event.get("write_errors", 0))
-            self._event_count = number
+        """Apply a record and return the associated span when available."""
+        self._event_count += 1
+        number = self._event_count
+        self.write_errors = max(self.write_errors, event.get("write_errors", 0))
+        if event["event"] == "conversation.message":
+            self.messages.append(event)
             return None
+        if event["event"] == "model.output.delta":
+            trace_id, span_id = event["trace_id"], event["span_id"]
+            if span_id is None:
+                self.unlinked_chunks.setdefault(trace_id, []).append(event)
+                return None
+            key = (trace_id, span_id)
+            self.chunks_by_span.setdefault(key, []).append(event)
+            span = self.spans.get(key)
+            return span if span is not None and span.record["kind"] == "model" else None
         key = (event["trace_id"], event["span_id"])
         span = self.spans.get(key)
         starting = event["event"].endswith("started")
@@ -193,9 +215,29 @@ class TraceView:
             span.start = event
         else:
             span.end = event
-        self.write_errors = max(self.write_errors, event.get("write_errors", 0))
-        self._event_count = number
         return span
+
+    def model_chunks(self, step: Span) -> list[dict]:
+        record = step.record
+        if record["kind"] != "model":
+            return []
+        trace_id = record["trace_id"]
+        chunks = self.chunks_by_span.get((trace_id, record["span_id"]), [])
+        if chunks:
+            return chunks
+        # Earlier writers omitted span IDs. Only associate a legacy turn when
+        # the completed trace contains exactly one model span and one turn.
+        unlinked = self.unlinked_chunks.get(trace_id, [])
+        trace = self.spans.get((trace_id, None))
+        if not unlinked or trace is None or trace.end is None:
+            return []
+        models = [
+            candidate for candidate in self.steps
+            if candidate.record["trace_id"] == trace_id and candidate.record["kind"] == "model"
+        ]
+        if len(models) == 1 and len({event["details"]["turn_id"] for event in unlinked}) == 1:
+            return unlinked
+        return []
 
     def is_open(self, span: Span) -> bool:
         if not self.following or span.missing_endpoint != "end":
@@ -263,6 +305,9 @@ class TraceView:
                 f" | {self.span_result(step)} | {'yes (boundary only)' if step.candidate else 'no'}"
             )
             key = (step.record["trace_id"], step.record["span_id"])
+            chunks = self.model_chunks(step)
+            if chunks:
+                lines.append(f"      Model output chunks: {len(chunks)}")
             for checkpoint in self.checkpoints_by_span.get(key, ()):
                 lines.append("      " + _checkpoint_label(checkpoint))
         lines.extend(["", COMMANDS])
@@ -308,6 +353,10 @@ class TraceView:
             else:
                 content = "omitted or not recorded in trace"
             lines.append(f"{title}: {content}")
+        chunks = self.model_chunks(step)
+        if chunks:
+            lines.append("Model output chunks:")
+            lines.extend("  " + _chunk_line(event) for event in chunks)
         if step.failed:
             error = (step.end or {}).get("error") or (step.start or {}).get("error")
             lines.append("Error: " + (quoted(error) if error else "details not recorded"))
@@ -444,6 +493,9 @@ async def follow(path: Path, *, checkpoint: Path | None = None) -> None:
                     span = view.add_event(event)
                     if event["event"] == "conversation.message":
                         updates.append(_message_line(event))
+                    elif event["event"] == "model.output.delta":
+                        if span is not None:
+                            updates.append(f"Step {span.number:02d} | {_chunk_line(event)}")
                     elif span is None:
                         continue
                     elif span.number is not None:

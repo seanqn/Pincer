@@ -53,7 +53,10 @@ class TraceRecordReader:
                     not isinstance(event[key], str) or not event[key]
                 ):
                     raise ValueError("invalid identifier")
-            if event["event"].startswith("span.") != (event["span_id"] is not None):
+            if (
+                event["event"] != "model.output.delta"
+                and event["event"].startswith("span.") != (event["span_id"] is not None)
+            ):
                 raise ValueError("invalid span identifier")
             if not isinstance(event["details"], dict):
                 raise ValueError("invalid details")

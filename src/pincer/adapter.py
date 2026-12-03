@@ -133,7 +133,7 @@ class OpenAIAgentsTraceAdapter(TracingProcessor):
 
     def record_model_output(
         self, trace_id: str, *, turn_id: str, sequence: int, output_kind: str,
-        content: str | None, item_id: str | None = None,
+        content: str | None, span_id: str | None = None, item_id: str | None = None,
         output_index: int | None = None, first_output_seconds: float | None = None,
     ) -> None:
         """Record one observed delta, with None for content the caller omits."""
@@ -145,14 +145,16 @@ class OpenAIAgentsTraceAdapter(TracingProcessor):
             "item_id": item_id,
             "output_index": output_index,
             "first_output_seconds": first_output_seconds,
-        })
+        }, span_id=span_id)
 
-    def _record_pincer_event(self, trace_id: str, event: str, kind: str, details: dict) -> None:
+    def _record_pincer_event(
+        self, trace_id: str, event: str, kind: str, details: dict, *, span_id: str | None = None,
+    ) -> None:
         record = {
             "source": "pincer",
             "event": event,
             "trace_id": trace_id,
-            "span_id": None,
+            "span_id": span_id,
             "parent_id": None,
             "kind": kind,
             "sdk_type": None,

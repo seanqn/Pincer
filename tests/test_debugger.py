@@ -382,3 +382,34 @@ def test_follow_displays_committed_checkpoint_changes(tmp_path, live_debugger):
     assert path.read_bytes() == b""
     command("quit")
     assert process.wait(timeout=5) == 0
+
+
+def test_follow_shows_chunks_under_open_model_step(offline, tmp_path, live_debugger):
+    events = read_events(offline)
+    model_start = next(
+        event for event in events if event["event"] == "span.started" and event["kind"] == "model"
+    )
+    path = tmp_path / "model-output.jsonl"
+    path.write_text("".join(
+        json.dumps(event) + "\n" for event in events if event["sequence"] <= model_start["sequence"]
+    ))
+    process, wait_for, command = live_debugger(path)
+    wait_for("Waiting for events")
+    chunk = dict(
+        model_start, source="pincer", event="model.output.delta",
+        sequence=model_start["sequence"] + 1, parent_id=None, sdk_type=None,
+        status="recorded", started_at=None, ended_at=None,
+        details={
+            "turn_id": "turn", "sequence": 1, "output_kind": "text", "content": "hello",
+            "item_id": None, "output_index": 0, "first_output_seconds": 0.01,
+        },
+    )
+    with path.open("a") as writer:
+        writer.write(json.dumps(chunk) + "\n")
+    wait_for("Step 01 | Chunk 01")
+    command("details")
+    details = wait_for('first output in 0.010s | "hello"')
+    assert "Selected: Step 01" in details
+    assert "Recorded result: Open" in details
+    command("quit")
+    assert process.wait(timeout=5) == 0

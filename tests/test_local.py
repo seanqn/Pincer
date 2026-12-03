@@ -106,7 +106,11 @@ def test_local_trace_command_records_and_displays_conversation(
     assert len({record["details"]["turn_id"] for record in deltas}) == 1
     assert deltas[0]["details"]["first_output_seconds"] >= 0
     assert deltas[1]["details"]["first_output_seconds"] is None
-    assert all(record["span_id"] is None for record in deltas)
+    model_start, = [
+        record for record in records
+        if record["kind"] == "model" and record["event"] == "span.started"
+    ]
+    assert {record["span_id"] for record in deltas} == {model_start["span_id"]}
     assert deltas[-1]["sequence"] < records[-2]["sequence"]
     messages = [record["details"] for record in records if record["event"] == "conversation.message"]
     expected = [{"turn": 1, "role": "assistant", "content": "ready"}]
@@ -125,4 +129,5 @@ def test_local_trace_command_records_and_displays_conversation(
     listing = capsys.readouterr().out
     assert 'Turn 1 | assistant: "ready"' in listing
     assert (prompt in listing) != omit_prompt
+    assert "Model output chunks: 2" in listing
     assert "INCOMPLETE:" not in listing

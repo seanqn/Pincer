@@ -104,9 +104,14 @@ def format_event(record: dict, *, verbose: bool = False) -> str:
 async def _run_local(args: argparse.Namespace) -> None:
     path = args.output or Path("traces") / f"live-{uuid4().hex}.jsonl"
     display_error = None
+    model_span_id = None
 
     def display(record: dict) -> None:
-        nonlocal display_error
+        nonlocal display_error, model_span_id
+        # This command runs exactly one model turn. Keep its start identity even
+        # if the SDK queues the last deltas until after the span has ended.
+        if record["event"] == "span.started" and record["kind"] == "model":
+            model_span_id = record["span_id"]
         if display_error is None:
             try:
                 print(format_event(record, verbose=args.verbose), flush=True)
@@ -141,6 +146,7 @@ async def _run_local(args: argparse.Namespace) -> None:
                         sequence=delta.sequence,
                         output_kind=delta.kind,
                         content=content,
+                        span_id=model_span_id,
                         item_id=delta.item_id or None,
                         output_index=delta.output_index,
                         first_output_seconds=delta.first_output_seconds,
