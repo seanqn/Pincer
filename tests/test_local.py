@@ -5,14 +5,16 @@ import httpx2
 import pytest
 from agents import Agent, RunConfig, Runner, set_trace_processors
 
+from examples.tool_breakpoint import run as run_breakpoint
 from pincer import OpenAIAgentsTraceAdapter
 from pincer import local
 from pincer.cli import main
+from pincer.runner import read_breakpoint
 from pincer.trace import iter_events
 
 
 @pytest.fixture
-def local_requests(monkeypatch):
+def local_requests(monkeypatch, request):
     monkeypatch.setenv("OPENAI_API_KEY", "hosted-key")
     monkeypatch.setenv("OPENAI_BASE_URL", "https://example.invalid/v1")
     monkeypatch.setenv("OPENAI_ORG_ID", "hosted-org")
@@ -20,13 +22,14 @@ def local_requests(monkeypatch):
     monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", "Authorization: Bearer custom-hosted-key")
     requests = []
 
+    chunks = getattr(request, "param", [
+        ({"role": "assistant", "content": "rea"}, None),
+        ({"content": "dy"}, None),
+        ({}, "stop"),
+    ])
+
     def respond(request):
         requests.append(request)
-        chunks = [
-            ({"role": "assistant", "content": "rea"}, None),
-            ({"content": "dy"}, None),
-            ({}, "stop"),
-        ]
         events = [
             "data: " + json.dumps({
                 "id": "chatcmpl-test",
@@ -131,3 +134,31 @@ def test_local_trace_command_records_and_displays_conversation(
     assert (prompt in listing) != omit_prompt
     assert "Model output chunks: 2" in listing
     assert "INCOMPLETE:" not in listing
+
+
+@pytest.mark.parametrize("local_requests", [[
+    ({"role": "assistant", "content": None}, None),
+    ({"tool_calls": [{
+        "index": 0,
+        "id": "call_lookup",
+        "type": "function",
+        "function": {"name": "lookup", "arguments": "{"},
+    }]}, None),
+    ({"tool_calls": [{"index": 0, "function": {"arguments": '"topic": "P'}}]}, None),
+    ({"tool_calls": [{"index": 0, "function": {"arguments": 'incer"}'}}]}, None),
+    ({}, "tool_calls"),
+]], indirect=True, ids=["fragmented-lookup"])
+def test_local_breakpoint_saves_streamed_tool_approval(tmp_path, local_requests, capsys):
+    asyncio.run(run_breakpoint("pause", tmp_path, local_url="http://127.0.0.1:8090/v1"))
+
+    request, = local_requests
+    body = json.loads(request.content)
+    assert body["stream"] is True
+    assert body["tool_choice"] == {"type": "function", "function": {"name": "lookup"}}
+    checkpoint = read_breakpoint(tmp_path / "checkpoint.sqlite3")
+    assert checkpoint.name == "lookup"
+    assert checkpoint.call_id == "call_lookup"
+    assert json.loads(checkpoint.arguments) == {"topic": "Pincer"}
+    output = capsys.readouterr().out
+    assert "Tool breakpoint: Paused before dispatch" in output
+    assert "Invoked local tool" not in output
